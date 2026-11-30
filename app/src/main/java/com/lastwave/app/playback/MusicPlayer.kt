@@ -2625,6 +2625,17 @@ class MusicPlayer @Inject constructor(
         }
 
         applicationScope.launch {
+            com.lastwave.app.playback.usb.InternalDirectPrefs.qualcommDirectFlow(appContext).collect { enabled ->
+                internalDirectOutput.setExperimentalQualcommDirect(enabled)
+                audioSinks.forEach { sink -> runCatching { sink.retryInternalDirect() } }
+                onMain {
+                    applyDacRoutingFor(currentSourceRateHz())
+                    updateSignalPath()
+                }
+            }
+        }
+
+        applicationScope.launch {
             com.lastwave.app.playback.usb.InternalDirectPrefs.forceSoftwareVolumeFlow(appContext).collect { force ->
                 exclusiveUsbOutput.setForceSoftwareVolume(force)
                 onMain { updateSignalPath() }

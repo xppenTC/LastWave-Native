@@ -366,6 +366,11 @@ fun evaluateSignalPath(i: SignalPathInput): SignalPathReport {
                 R.string.internal_reason_mixed,
                 passed = false,
             )
+            internal.backend == InternalBackend.QUALCOMM_DIRECT -> PathCheck(
+                R.string.signal_label_mixer,
+                R.string.signal_detail_internal_mixer_qualcomm_direct,
+                passed = true,
+            )
             internal.backend == InternalBackend.DIRECT_TRACK && internal.directVerified -> PathCheck(
                 R.string.signal_label_mixer,
                 R.string.signal_detail_internal_mixer_direct_track,
@@ -568,6 +573,7 @@ private fun finishReport(
     val engine = when {
         i.usbExclusiveActive -> "USB Exclusive Output"
         projected -> "Android AudioTrack"
+        internal?.backend == InternalBackend.QUALCOMM_DIRECT -> "Direct HAL (Qualcomm DIRECT)"
         internal?.backend == InternalBackend.DIRECT_TRACK -> "Direct HAL (AudioTrack DIRECT)"
         internal != null -> "Direct HAL (AAudio MMAP)"
         i.platformBitPerfectConfigured -> "Android Bit-Perfect Output"

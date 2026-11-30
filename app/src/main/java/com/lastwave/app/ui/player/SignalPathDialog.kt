@@ -363,6 +363,8 @@ fun SignalPathDialog(
                 // Android Auto's track is a plain shared one; DIRECT_TRACK is an AudioTrack, not AAudio.
                 val routeTrack = if (report.internalSession?.route == InternalRoute.ANDROID_AUTO) {
                     stringResource(R.string.signal_shared_track)
+                } else if (report.internalSession?.backend == com.lastwave.app.playback.InternalBackend.QUALCOMM_DIRECT) {
+                    stringResource(R.string.signal_internal_backend_qualcomm_direct)
                 } else if (report.internalSession?.backend == com.lastwave.app.playback.InternalBackend.DIRECT_TRACK) {
                     stringResource(R.string.signal_internal_backend_direct)
                 } else if (report.internalDirectActive) {
@@ -449,6 +451,8 @@ fun SignalPathDialog(
                                 session.deviceRateHz,
                                 InternalDirectStream.labelOf(session.deviceEncoding),
                             ) + when {
+                                session.backend == com.lastwave.app.playback.InternalBackend.QUALCOMM_DIRECT ->
+                                    " • " + stringResource(R.string.signal_internal_backend_qualcomm_direct)
                                 session.backend == com.lastwave.app.playback.InternalBackend.DIRECT_TRACK ->
                                     " • " + stringResource(R.string.signal_internal_backend_direct)
                                 session.mmap -> " • MMAP"

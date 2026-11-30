@@ -39,6 +39,8 @@ enum class InternalRoute { SPEAKER, WIRED, BLUETOOTH, USB, ANDROID_AUTO, OTHER, 
 
 /** How the mixer is bypassed. */
 enum class InternalBackend {
+    /** Private C++ android::AudioTrack with AUDIO_OUTPUT_FLAG_DIRECT (0x1) for Qualcomm direct_pcm_out. */
+    QUALCOMM_DIRECT,
     /** Vendor `direct_pcm_out` profile via a 24-bit AudioTrack (UAPP HiRes Direct recipe). */
     DIRECT_TRACK,
     /** AAudio EXCLUSIVE (MMAP) stream — source rate, else 48 kHz, else device native. */
@@ -129,6 +131,8 @@ class InternalDirectOutput @Inject constructor(
     private val openLock = Any()
 
     @Volatile private var wanted = false
+    @Volatile private var experimentalQualcommDirect = false
+    @Volatile private var qualcommTrack: QualcommDirectStream? = null
     @Volatile private var stream: InternalDirectStream? = null
     @Volatile private var track: DirectTrackStream? = null
 
@@ -223,9 +227,26 @@ class InternalDirectOutput @Inject constructor(
 
     fun isActive(): Boolean = _session.value != null && isAlive()
 
-    fun hasOpenStream(): Boolean = stream != null || track != null
+    fun setExperimentalQualcommDirect(enabled: Boolean) {
+        if (experimentalQualcommDirect == enabled) return
+        experimentalQualcommDirect = enabled
+        synchronized(openLock) {
+            openCache.clear()
+            mixedRoutes.clear()
+            cachedProbe = null
+            if (!enabled) {
+                qualcommTrack?.markDead()
+            }
+        }
+        refreshAvailability()
+    }
+
+    fun isExperimentalQualcommDirect(): Boolean = experimentalQualcommDirect
+
+    fun hasOpenStream(): Boolean = qualcommTrack != null || stream != null || track != null
 
     fun isAlive(): Boolean {
+        qualcommTrack?.let { return it.isAlive() }
         track?.let { return it.isAlive() }
         return stream?.counters()?.getOrNull(3) == 1L
     }
@@ -236,6 +257,7 @@ class InternalDirectOutput @Inject constructor(
     fun requiresResampling(): Boolean = _session.value?.resampled == true
 
     fun underruns(): Long {
+        qualcommTrack?.let { return it.underruns() }
         track?.let { return it.underruns() }
         return stream?.counters()?.getOrNull(2) ?: 0L
     }
@@ -244,7 +266,10 @@ class InternalDirectOutput @Inject constructor(
     fun currentRoute(): Pair<InternalRoute, String> {
         // Android Auto captures media into its own stream whatever device Android reports.
         val uiMode = appContext.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
-        if (carConnected || uiMode?.currentModeType == Configuration.UI_MODE_TYPE_CAR) {
+        val outTypes = runCatching {
+            audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.map { it.type }
+        }.getOrNull().orEmpty()
+        if (carConnected || isAndroidAutoRoute(uiMode?.currentModeType ?: Configuration.UI_MODE_TYPE_NORMAL, outTypes)) {
             return InternalRoute.ANDROID_AUTO to "Android Auto"
         }
         val manager = audioManager ?: return InternalRoute.UNKNOWN to ""
@@ -323,13 +348,19 @@ class InternalDirectOutput @Inject constructor(
             if (reuseLocked(format, srcEnc)) return true
             closeLocked()
             // Android Auto mixes every app into the one stream it sends the car: nothing
-            // reaches the car unmixed, and MMAP would skip that capture (sound on the phone).
+            // reaches the car unmixed, and MMAP/Qualcomm direct would skip that capture (sound on the phone).
             if (route == InternalRoute.ANDROID_AUTO) {
                 if (!openProjectionTrackLocked(format, srcEnc, sourceBits, routeName)) {
                     return fail(InternalDirectReason.MIXED_BY_ANDROID)
                 }
                 lastFailure = null
                 return true.also { scope.launch { refreshAvailability() } }
+            }
+            if (experimentalQualcommDirect && QUALCOMM_DIRECT_OK && NATIVE_OK) {
+                if (openQualcommDirectLocked(format, srcEnc, sourceBits, route, routeName)) {
+                    lastFailure = null
+                    return true.also { scope.launch { refreshAvailability() } }
+                }
             }
             if (DIRECT_TRACK_OK) {
                 when (openDirectTrackLocked(format, srcEnc, sourceBits, route, routeName)) {
@@ -367,6 +398,15 @@ class InternalDirectOutput @Inject constructor(
         if (activeSourceRateHz != format.sampleRate || activeSourceEncoding != srcEnc ||
             activeSourceChannels != format.channelCount
         ) return false
+        if (experimentalQualcommDirect && qualcommTrack == null && QUALCOMM_DIRECT_OK && NATIVE_OK &&
+            _session.value?.route != InternalRoute.ANDROID_AUTO
+        ) {
+            return false
+        }
+        qualcommTrack?.let {
+            it.pause()
+            it.flush()
+        }
         track?.let {
             it.pause()
             it.flush()
@@ -378,6 +418,55 @@ class InternalDirectOutput @Inject constructor(
         playing = false
         rebaseClock()
         lastFailure = null
+        return true
+    }
+
+    private fun openQualcommDirectLocked(
+        format: Format,
+        srcEnc: Int,
+        sourceBits: Int,
+        route: InternalRoute,
+        routeName: String,
+    ): Boolean {
+        val created = QualcommDirectStream(appContext.packageName)
+        if (!created.open(format.sampleRate, format.channelCount)) {
+            created.release()
+            return false
+        }
+        qualcommTrack = created
+        val wireEnc = InternalDirectStream.ENC_I24
+        val halRate = created.halSampleRateHz.takeIf { it > 0 } ?: format.sampleRate
+        activeSourceRateHz = format.sampleRate
+        activeSourceEncoding = srcEnc
+        activeSourceChannels = format.channelCount
+        deviceRateHz = halRate
+        deviceEncoding = wireEnc
+        deviceChannels = format.channelCount
+        deviceBufferFrames = created.bufferFrames
+        playing = false
+        rebaseClock()
+        _session.value = InternalDirectSession(
+            route = route,
+            routeName = routeName,
+            sourceRateHz = format.sampleRate,
+            sourceEncoding = srcEnc,
+            sourceBits = sourceBits,
+            deviceRateHz = halRate,
+            deviceEncoding = wireEnc,
+            deviceChannels = format.channelCount,
+            resampled = halRate != format.sampleRate,
+            formatConverted = wireEnc != srcEnc,
+            formatLossless = halRate == format.sampleRate && isLossless(srcEnc, sourceBits, wireEnc),
+            mmap = false,
+            deviceBufferFrames = created.bufferFrames,
+            backend = InternalBackend.QUALCOMM_DIRECT,
+            directVerified = true,
+        )
+        Log.i(
+            TAG,
+            "INTERNAL DIRECT (Qualcomm private) engaged route=$route src=${format.sampleRate}Hz " +
+                "${InternalDirectStream.labelOf(srcEnc)} -> hal=${halRate}Hz 24-bit (fmt=0x${created.halFormat.toString(16)})",
+        )
         return true
     }
 
@@ -586,6 +675,17 @@ class InternalDirectOutput @Inject constructor(
     fun write(buffer: ByteBuffer, presentationTimeUs: Long, media3Encoding: Int, channels: Int): Boolean {
         if (!buffer.hasRemaining()) return true
         val enc = encodingOf(media3Encoding) ?: return false
+        qualcommTrack?.let { qcom ->
+            val anchor = if (startNeedsInit) qcom.playedFrames() else 0L
+            val before = buffer.position()
+            val done = qcom.write(buffer, enc, channels)
+            if (startNeedsInit && (done || buffer.position() != before)) {
+                startMediaTimeUs = presentationTimeUs.coerceAtLeast(0L)
+                baseConsumedFrames = anchor
+                startNeedsInit = false
+            }
+            return done
+        }
         track?.let { direct ->
             val anchor = if (startNeedsInit) direct.playedFrames() else 0L
             val before = buffer.position()
@@ -618,18 +718,21 @@ class InternalDirectOutput @Inject constructor(
 
     fun play() {
         playing = true
+        qualcommTrack?.play()
         track?.play()
         stream?.start()
     }
 
     fun pause() {
         playing = false
+        qualcommTrack?.pause()
         track?.pause()
         stream?.pause()
     }
 
     /** Seek/stop: drop everything queued and re-anchor the media clock on the next write. */
     fun flush() {
+        qualcommTrack?.flush()
         track?.flush()
         stream?.flush()
         rebaseClock()
@@ -637,6 +740,10 @@ class InternalDirectOutput @Inject constructor(
 
     fun getCurrentPositionUs(): Long {
         if (startNeedsInit || deviceRateHz <= 0) return AudioSink.CURRENT_POSITION_NOT_SET
+        qualcommTrack?.let { qcom ->
+            val played = (qcom.playedFrames() - baseConsumedFrames).coerceAtLeast(0L)
+            return startMediaTimeUs + played * C.MICROS_PER_SECOND / deviceRateHz
+        }
         track?.let { direct ->
             val played = (direct.playedFrames() - baseConsumedFrames).coerceAtLeast(0L)
             return startMediaTimeUs + played * C.MICROS_PER_SECOND / deviceRateHz
@@ -649,6 +756,7 @@ class InternalDirectOutput @Inject constructor(
 
     /** Audio still queued (ring / AudioTrack), or the device buffer still draining. */
     fun hasPendingData(): Boolean {
+        qualcommTrack?.let { return it.hasPendingData() }
         track?.let { return it.hasPendingData() }
         val target = stream ?: return false
         val buffered = target.counters()[1]
@@ -663,6 +771,10 @@ class InternalDirectOutput @Inject constructor(
 
     /** Sink reset between items: keep the output for a same-format next item. */
     fun prepareForNextItem() {
+        qualcommTrack?.let {
+            it.pause()
+            it.flush()
+        }
         track?.let {
             it.pause()
             it.flush()
@@ -683,10 +795,12 @@ class InternalDirectOutput @Inject constructor(
     private fun rebaseClock() {
         startNeedsInit = true
         startMediaTimeUs = 0L
-        baseConsumedFrames = track?.playedFrames() ?: stream?.counters()?.getOrNull(0) ?: 0L
+        baseConsumedFrames = qualcommTrack?.playedFrames() ?: track?.playedFrames() ?: stream?.counters()?.getOrNull(0) ?: 0L
     }
 
     private fun closeLocked() {
+        qualcommTrack?.release()
+        qualcommTrack = null
         track?.release()
         track = null
         stream?.let {
@@ -724,6 +838,7 @@ class InternalDirectOutput @Inject constructor(
                     openCache.clear()
                     mixedRoutes.clear()
                     cachedProbe = null
+                    qualcommTrack?.markDead()
                 }
                 refreshAvailability()
                 _deviceChanges.update { it + 1 }
@@ -763,6 +878,14 @@ class InternalDirectOutput @Inject constructor(
 
         /** 24-bit packed / 32-bit AudioTrack encodings need Android 12. */
         private val DIRECT_TRACK_OK: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+        /** Private C++ AudioTrack ABI layout (AttributionSourceState with deviceId) requires Android 14+. */
+        private val QUALCOMM_DIRECT_OK: Boolean get() = Build.VERSION.SDK_INT >= 34
+
+        /** True when Android Auto projection (car mode or REMOTE_SUBMIX output) is active. */
+        fun isAndroidAutoRoute(uiModeType: Int, outputDeviceTypes: Collection<Int>): Boolean =
+            uiModeType == Configuration.UI_MODE_TYPE_CAR ||
+                AudioDeviceInfo.TYPE_REMOTE_SUBMIX in outputDeviceTypes
 
         // Lazy: the pure helpers below must stay usable in JVM unit tests.
         private val MEDIA_ATTRIBUTES: AudioAttributes by lazy {

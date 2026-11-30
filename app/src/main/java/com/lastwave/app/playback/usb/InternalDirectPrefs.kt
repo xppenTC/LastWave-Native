@@ -24,6 +24,7 @@ private val Context.internalDirectDataStore: DataStore<Preferences> by preferenc
 object InternalDirectPrefs {
 
     private val KEY_ENABLED = booleanPreferencesKey("internal_direct_enabled")
+    private val KEY_QUALCOMM_DIRECT = booleanPreferencesKey("qualcomm_direct_experimental")
     private val KEY_FORCE_SOFTWARE_VOLUME = booleanPreferencesKey("force_software_volume")
 
     fun enabledFlow(context: Context): Flow<Boolean> =
@@ -33,6 +34,16 @@ object InternalDirectPrefs {
 
     suspend fun setEnabled(context: Context, enabled: Boolean) {
         context.applicationContext.internalDirectDataStore.edit { it[KEY_ENABLED] = enabled }
+    }
+
+    /** True = try Android's private C++ AudioTrack API (AUDIO_OUTPUT_FLAG_DIRECT) before fallback. */
+    fun qualcommDirectFlow(context: Context): Flow<Boolean> =
+        context.applicationContext.internalDirectDataStore.data
+            .catch { emit(emptyPreferences()) }
+            .map { it[KEY_QUALCOMM_DIRECT] == true }
+
+    suspend fun setQualcommDirect(context: Context, enabled: Boolean) {
+        context.applicationContext.internalDirectDataStore.edit { it[KEY_QUALCOMM_DIRECT] = enabled }
     }
 
     /** True = never use the DAC's hardware (Feature Unit) volume in USB exclusive mode. */
