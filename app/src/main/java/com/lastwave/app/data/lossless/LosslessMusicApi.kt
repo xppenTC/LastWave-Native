@@ -5,6 +5,8 @@ import android.util.Log
 import com.lastwave.app.data.artwork.awaitSuccessfulBodyOrNull
 import com.lastwave.app.data.plugin.ModuleManager
 import com.lastwave.app.data.addon.AddonClient
+import com.lastwave.app.data.addon.AddonEndpoint
+import com.lastwave.app.data.zarz.Zarz
 import com.lastwave.app.data.addon.AddonTrack
 import com.lastwave.app.data.addon.AddonStream
 import com.lastwave.app.data.addon.HybridMediaServer
@@ -780,8 +782,14 @@ class LosslessMusicApi @Inject constructor(
         val addons = settingsPreferences.httpAddons.value
         val enabled = addons.filter { it.enabled && it.url.isNotBlank() }
         if (enabled.isNotEmpty()) {
-            return enabled.map {
-                BackendCredentials(baseUrl = AddonClient.normalizeBase(it.url), apiKey = "addon", isAddon = true)
+            // A built-in source (Tidal, Qobuz) not verified yet would only burn its turn.
+            return enabled.mapNotNull {
+                val base = if (Zarz.isZarz(it.url)) {
+                    Zarz.provider(it.url)?.takeIf { p -> p.session.verified.value }?.url ?: return@mapNotNull null
+                } else {
+                    AddonClient.normalizeBase(it.url)
+                }
+                BackendCredentials(baseUrl = base, apiKey = "addon", isAddon = true)
             }
         }
         val addonUrl = settingsPreferences.addonUrl.value
@@ -1074,6 +1082,8 @@ class LosslessMusicApi @Inject constructor(
             val key = "${creds.baseUrl}|${plan.qualityParam}|${plan.isAtmosPreferred}|${targetSeconds ?: 0}|$query"
             val fresh = synchronized(warmedSearchKeys) { warmedSearchKeys.put(key, Unit) == null }
             if (!fresh) continue
+            // The warm-up header is an HTTP-addon feature; the broker has nothing to pre-prepare.
+            if (Zarz.isZarz(creds.baseUrl)) continue
             val client = AddonClient(creds.baseUrl, resolutionClient, nativeSecrets = nativeSecrets)
             val result = try {
                 currentCoroutineContext().ensureActive()
@@ -1210,7 +1220,8 @@ class LosslessMusicApi @Inject constructor(
         isDownload: Boolean = false,
         noteFailures: Boolean = true,
     ): LosslessAudioStream? {
-        val addonClient = AddonClient(addonBaseUrl, resolutionClient, nativeSecrets = nativeSecrets)
+        val addonClient: AddonEndpoint = Zarz.provider(addonBaseUrl)
+            ?: AddonClient(addonBaseUrl, resolutionClient, nativeSecrets = nativeSecrets)
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
         val queries = plan.queries
         val isAtmosPreferred = plan.isAtmosPreferred

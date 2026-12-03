@@ -23,6 +23,12 @@ import java.util.concurrent.TimeUnit
  *  - /search?q=...&quality=...&atmos=...
  *  - /stream/{id}?quality=...&atmos=...
  */
+/** What the lossless resolver needs from a source: an HTTP addon or a built-in one (`data/zarz`). */
+interface AddonEndpoint {
+    suspend fun search(query: String, quality: String, atmos: Boolean = false, warmTarget: String? = null): Result<List<AddonTrack>>
+    suspend fun stream(trackId: String, quality: String, atmos: Boolean = false, isDownload: Boolean = false): Result<AddonStream>
+}
+
 class AddonClient(
     rawBaseUrl: String,
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -31,7 +37,7 @@ class AddonClient(
         .build(),
     private val clientSecret: String? = null,
     private val nativeSecrets: NativeSecrets? = null,
-) {
+) : AddonEndpoint {
     val baseUrl: String = normalizeBase(rawBaseUrl)
 
     /** HTTP status of the last manifest or search answer, shown by the Test button. */
@@ -101,11 +107,11 @@ class AddonClient(
         search("test", "lossless", false).map { it.size }
     }
 
-    suspend fun search(
+    override suspend fun search(
         query: String,
         quality: String,
-        atmos: Boolean = false,
-        warmTarget: String? = null,
+        atmos: Boolean,
+        warmTarget: String?,
     ): Result<List<AddonTrack>> = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank()) return@withContext Result.failure(IllegalArgumentException("Empty addon URL"))
         val q = query.trim()
@@ -201,11 +207,11 @@ class AddonClient(
         }
     }
 
-    suspend fun stream(
+    override suspend fun stream(
         trackId: String,
         quality: String,
-        atmos: Boolean = false,
-        isDownload: Boolean = false,
+        atmos: Boolean,
+        isDownload: Boolean,
     ): Result<AddonStream> = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank()) return@withContext Result.failure(IllegalArgumentException("Empty addon URL"))
         val cleanId = trackId.trim()
