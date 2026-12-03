@@ -1,6 +1,11 @@
 package com.lastwave.app.data.zarz
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -34,5 +39,19 @@ class ZarzSessionTest {
         assertEquals("gr_4/56", ZarzSession.grantFrom("mornye://session-grant?cb_version=v2grant&state=n&grant=gr_4%2F56"))
         assertNull(ZarzSession.grantFrom("mornye://session-grant?state=n"))
         assertNull(ZarzSession.grantFrom("https://evil.example/?grant=x"))
+    }
+
+    /** The Order mode's turn running out must stop the call, not read as a miss and go on. */
+    @Test fun aTurnThatRunsOutCancelsInsteadOfReadingAsAMiss() = runBlocking {
+        var wentOn = false
+        val result = withTimeoutOrNull(50) {
+            ZarzSession.attempt { delay(1_000); 1 }.also { wentOn = true }
+        }
+        assertNull(result)
+        assertFalse(wentOn)
+    }
+
+    @Test fun aFailureStaysAResult() = runBlocking {
+        assertTrue(ZarzSession.attempt<Int> { error("broker down") }.isFailure)
     }
 }

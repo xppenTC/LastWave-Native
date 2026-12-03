@@ -2,13 +2,15 @@ package com.lastwave.app.data.zarz
 
 import android.content.SharedPreferences
 import android.util.Log
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -17,15 +19,21 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.ByteString.Companion.encodeUtf8
+import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** The broker wants its one-time captcha again before it answers. */
 class VerificationRequired : Exception("Verification required")
@@ -181,18 +189,19 @@ class ZarzSession(
         }.onFailure { Log.w(TAG, "$appVersion: session refresh failed: ${it.message}") }
     }
 
-    private suspend fun send(method: String, url: String, body: String?, headers: Map<String, String>): Pair<Int, JsonObject?> =
-        withContext(Dispatchers.IO) {
-            val request = Request.Builder().url(url)
-                .header("Accept", "application/json")
-                .header("User-Agent", USER_AGENT)
-                .apply { headers.forEach { (k, v) -> header(k, v) } }
-                .method(method, body?.toRequestBody(JSON_TYPE))
-                .build()
-            http.newCall(request).execute().use { response ->
-                response.code to runCatching { json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject }.getOrNull()
-            }
-        }
+    private suspend fun send(method: String, url: String, body: String?, headers: Map<String, String>): Pair<Int, JsonObject?> {
+        val request = Request.Builder().url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .method(method, body?.toRequestBody(JSON_TYPE))
+            .build()
+        val started = System.nanoTime()
+        val (code, text) = http.newCall(request).awaitText()
+        // The broker is the slow part of a Tidal / Qobuz play; this is how to see it.
+        Log.i(TAG, "$appVersion $method ${url.substringAfter(BASE).substringBefore('?')} -> HTTP $code in ${(System.nanoTime() - started) / 1_000_000}ms")
+        return code to runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+    }
 
     companion object {
         private const val TAG = "LastWaveZarz"
@@ -214,6 +223,34 @@ class ZarzSession(
         private val json = Json { ignoreUnknownKeys = true }
 
         internal fun JsonObject.str(name: String): String = (this[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+        /**
+         * Code and body, error bodies included (they carry the broker's error code). Cancelling the
+         * caller cancels the call: a blocking execute kept an Order-mode turn waiting for the broker
+         * long after its time was up.
+         */
+        internal suspend fun Call.awaitText(): Pair<Int, String> = suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching { response.use { it.code to it.body?.string().orEmpty() } }
+                    result.fold(continuation::resume, continuation::resumeWithException)
+                }
+            })
+        }
+
+        /**
+         * [block]'s result, its failure as a Result; a cancellation of this coroutine (the Order
+         * mode's turn ran out) still cancels instead of reading as a miss.
+         */
+        internal suspend inline fun <T> attempt(block: () -> T): Result<T> = try {
+            Result.success(block())
+        } catch (e: Exception) {
+            if (e is CancellationException) currentCoroutineContext().ensureActive()
+            Result.failure(e)
+        }
 
         private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 

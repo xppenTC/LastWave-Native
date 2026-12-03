@@ -5,11 +5,11 @@ import android.content.SharedPreferences
 import com.lastwave.app.data.addon.AddonEndpoint
 import com.lastwave.app.data.addon.AddonStream
 import com.lastwave.app.data.addon.AddonTrack
+import com.lastwave.app.data.zarz.ZarzSession.Companion.attempt
+import com.lastwave.app.data.zarz.ZarzSession.Companion.awaitText
 import com.lastwave.app.data.zarz.ZarzSession.Companion.str
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -86,10 +86,11 @@ sealed class ZarzProvider(
     }
 
     /** A plain (unsigned) catalogue call: the HTTP code and the JSON answer, if any. */
-    protected suspend fun fetch(request: Request.Builder): Pair<Int, JsonObject?> = withContext(Dispatchers.IO) {
-        http.newCall(request.header("Accept", "application/json").header("User-Agent", ZarzSession.USER_AGENT).build()).execute().use { r ->
-            r.code to if (r.isSuccessful) runCatching { json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject }.getOrNull() else null
-        }
+    protected suspend fun fetch(request: Request.Builder): Pair<Int, JsonObject?> {
+        val (code, text) = http.newCall(
+            request.header("Accept", "application/json").header("User-Agent", ZarzSession.USER_AGENT).build(),
+        ).awaitText()
+        return code to if (code in 200..299) runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() else null
     }
 
     protected fun JsonObject.obj(name: String): JsonObject? = this[name] as? JsonObject
@@ -124,7 +125,7 @@ private class TidalProvider(prefs: SharedPreferences, http: OkHttpClient) :
         token
     }
 
-    override suspend fun search(query: String, quality: String, atmos: Boolean, warmTarget: String?): Result<List<AddonTrack>> = runCatching {
+    override suspend fun search(query: String, quality: String, atmos: Boolean, warmTarget: String?): Result<List<AddonTrack>> = attempt {
         val url = "$API/search/tracks?query=${enc(query)}&limit=$LIMIT&offset=0&countryCode=US&locale=en_US&deviceType=BROWSER"
         val (code, body) = fetch(Request.Builder().url(url).header("Authorization", "Bearer ${accessToken()}"))
         if (code == 401) tokenLock.withLock { token = "" }
@@ -150,7 +151,7 @@ private class TidalProvider(prefs: SharedPreferences, http: OkHttpClient) :
 
     // The broker answers with a base64 manifest: a JSON list of FLAC URLs or, more often now,
     // a DASH manifest of FLAC segments, which the player opens like an addon's manifestXml.
-    override suspend fun stream(trackId: String, quality: String, atmos: Boolean, isDownload: Boolean): Result<AddonStream> = runCatching {
+    override suspend fun stream(trackId: String, quality: String, atmos: Boolean, isDownload: Boolean): Result<AddonStream> = attempt {
         val tier = when {
             atmos -> throw ZarzException("Tidal via the broker: no Dolby Atmos")
             quality == "hi_res" -> "HI_RES_LOSSLESS"
@@ -193,9 +194,9 @@ private class QobuzProvider(prefs: SharedPreferences, http: OkHttpClient) :
     ZarzProvider("qobuz", "Qobuz", "qobuz-web@1.2.21", prefs, http) {
 
     /** The broker's signed catalogue first, as qobuz-web does; Qobuz's own public API only if that fails. */
-    override suspend fun search(query: String, quality: String, atmos: Boolean, warmTarget: String?): Result<List<AddonTrack>> = runCatching {
+    override suspend fun search(query: String, quality: String, atmos: Boolean, warmTarget: String?): Result<List<AddonTrack>> = attempt {
         val params = "query=${enc(query)}&limit=$LIMIT&offset=0"
-        val body = runCatching { session.get("/qbz/track/search?$params&app_id=$APP_ID") }
+        val body = attempt { session.get("/qbz/track/search?$params&app_id=$APP_ID") }
             .onFailure { if (it is VerificationRequired) throw it }
             .getOrNull()
             ?: fetch(Request.Builder().url("https://www.qobuz.com/api.json/0.2/track/search?$params").header("X-App-Id", WIDGET_APP_ID)).second
@@ -219,7 +220,7 @@ private class QobuzProvider(prefs: SharedPreferences, http: OkHttpClient) :
         }
     }
 
-    override suspend fun stream(trackId: String, quality: String, atmos: Boolean, isDownload: Boolean): Result<AddonStream> = runCatching {
+    override suspend fun stream(trackId: String, quality: String, atmos: Boolean, isDownload: Boolean): Result<AddonStream> = attempt {
         val tier = when {
             atmos -> throw ZarzException("Qobuz has no Dolby Atmos")
             quality == "hi_res" -> "hi-res-max"
