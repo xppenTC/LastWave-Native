@@ -51,6 +51,11 @@ class ZarzBrokerErrorsTest {
         assertEquals(1, calls)
     }
 
+    @Test fun aShortWaitIsWaitedOutAndAskedOnceMore() {
+        assertTrue(failureOf(session(429, """{"error":"Server busy, retry shortly"}""", retryAfter = "1")) is ZarzBusy)
+        assertEquals(2, calls)
+    }
+
     @Test fun aBadRequestIsNotBusy() {
         assertFalse(failureOf(session(404, """{"error":"Upstream request failed"}""")) is ZarzBusy)
     }

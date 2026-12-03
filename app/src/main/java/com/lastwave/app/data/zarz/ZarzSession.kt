@@ -160,6 +160,7 @@ class ZarzSession(
     private suspend fun call(method: String, path: String, text: String?, headers: Map<String, String>): JsonObject {
         refreshIfDue()
         var providerRetries = 0
+        var waited = false
         while (true) {
             val current = record
             if (!current.usable()) {
@@ -183,6 +184,11 @@ class ZarzSession(
                 (code == 401 && error == "SESSION_INVALID") || (code == 428 && error == "VERIFY_REQUIRED") -> {
                     lose(current)
                     throw VerificationRequired()
+                }
+                // Mornye waits a short Retry-After and asks again; only a long one blocks the client.
+                (code == 429 || code >= 500) && retryAfter in 1..SHORT_WAIT_S && !waited -> {
+                    waited = true
+                    delay(retryAfter * 1000)
                 }
                 else -> {
                     val message = "HTTP $code for $path" + body?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
@@ -238,7 +244,7 @@ class ZarzSession(
         val parsed = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
         val retryAfter = retryHeader?.trim()?.toLongOrNull() ?: parsed?.str("retry_after_seconds")?.toLongOrNull() ?: 0L
         // The broker is the slow part of a Tidal / Qobuz play; this is how to see it.
-        val said = if (code in 200..299 || parsed == null) "" else listOf("code", "origin", "action").map { parsed.str(it) }.filter { it.isNotBlank() }.joinToString(" ", " [", "]")
+        val said = if (code in 200..299 || parsed == null) "" else listOf("code", "origin", "action").map { parsed.str(it) }.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }?.joinToString(" ", " [", "]").orEmpty()
         Log.i(TAG, "$call -> HTTP $code$said${if (retryAfter > 0) " retry-after=${retryAfter}s" else ""} in ${ms()}ms")
         return Triple(code, parsed, retryAfter)
     }
@@ -262,6 +268,7 @@ class ZarzSession(
 
         /** Mornye's cap: a client that moved to another network recovers without waiting hours. */
         private const val MAX_WAIT_S = 15 * 60L
+        private const val SHORT_WAIT_S = 2L
         private val JSON_TYPE = "application/json".toMediaType()
         private val json = Json { ignoreUnknownKeys = true }
 
