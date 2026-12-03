@@ -187,6 +187,9 @@ class LosslessMusicApi @Inject constructor(
 
         private const val MAX_URL_SOURCES = 200
 
+        /** Laya's STREAM_ATTEMPTS: tracks of one search a zarz source opens, each a ticket and a link. */
+        private const val BROKER_STREAM_ATTEMPTS = 3
+
         /** Ceiling for one lossless resolve while playback continues on another source. */
         private const val RESOLVE_BUDGET_MS = 30_000L
 
@@ -992,6 +995,8 @@ class LosslessMusicApi @Inject constructor(
         val queries: List<String>,
         val qualityParam: String,
         val isAtmosPreferred: Boolean,
+        /** Laya's two (title + artist, then title): the zarz broker blocks clients that ask more. */
+        val brokerQueries: List<String>,
     )
 
     /** The exact search requests [resolveFromAddon] sends, in order. */
@@ -1034,7 +1039,11 @@ class LosslessMusicApi @Inject constructor(
             QUALITY_DATA_SAVER -> "low"
             else -> "lossless"
         }
-        return AddonSearchPlan(queries, qualityParam, preferredQuality == QUALITY_DOLBY_ATMOS)
+        val brokerQueries = listOfNotNull(
+            if (primaryArtist.isNotBlank()) "$searchableTitle $primaryArtist".trim() else null,
+            searchableTitle.trim(),
+        ).filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) }
+        return AddonSearchPlan(queries, qualityParam, preferredQuality == QUALITY_DOLBY_ATMOS, brokerQueries)
     }
 
     /** Search keys already warmed this process; bounded LRU. */
@@ -1224,7 +1233,10 @@ class LosslessMusicApi @Inject constructor(
         val addonClient: AddonEndpoint = Zarz.provider(addonBaseUrl)
             ?: AddonClient(addonBaseUrl, resolutionClient, nativeSecrets = nativeSecrets)
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
-        val queries = plan.queries
+        // The zarz broker answers a burst of searches and tickets with a captcha for every client
+        // on the IP, so it is asked as Laya asks it (SourceResolver: 2 queries, STREAM_ATTEMPTS = 3).
+        val isBroker = Zarz.isZarz(addonBaseUrl)
+        val queries = if (isBroker) plan.brokerQueries else plan.queries
         val isAtmosPreferred = plan.isAtmosPreferred
         val qualityParam = plan.qualityParam
 
@@ -1280,7 +1292,9 @@ class LosslessMusicApi @Inject constructor(
         // - Atmos (28): atmos -> hi_res -> lossless -> high, then YouTube. Only path containing "atmos".
         // - Hi-Res (27/7): step DOWN only (hi_res -> lossless -> high), never up to Atmos. YouTube last.
         // - 320 / Data Saver: exact lossy tier only; never resolve to lossless or Hi-Res.
+        // A broker tier already answers with the best copy at or below it; it has no Atmos.
         val qualitiesToTry = qualityTiers(qualityParam, isAtmosPreferred)
+            .let { tiers -> if (isBroker) tiers.filter { it != "atmos" }.take(1) else tiers }
         for (q in qualitiesToTry) {
             // Each tier declares its own intent: only the immersive tier
             // asks for the spatial mix, later tiers ask for stereo so a
@@ -1291,7 +1305,7 @@ class LosslessMusicApi @Inject constructor(
 
             // Hi-res / Atmos tiers scan wider: a silently-downgraded answer
             // below must not consume the attempt budget for the whole tier.
-            val tierBudget = if (wantAtmos) 3 else if (wantsHiRes && q == "hi_res") 4 else 2
+            val tierBudget = if (isBroker) BROKER_STREAM_ATTEMPTS else if (wantAtmos) 3 else if (wantsHiRes && q == "hi_res") 4 else 2
             for (candidate in targetCandidates.take(tierBudget)) {
                 currentCoroutineContext().ensureActive()
                 val trackId = candidate.rawAddonId.ifBlank { candidate.id.toString() }
@@ -1301,7 +1315,7 @@ class LosslessMusicApi @Inject constructor(
                 streamResult.exceptionOrNull()?.let { first ->
                     val retryable = first.message?.contains("HTTP 429") != true &&
                         (first.message?.contains("HTTP 5") == true || isNetworkException(first))
-                    if (retryable) {
+                    if (retryable && !isBroker) {
                         delay(150)
                         streamResult = addonClient.stream(trackId, q, wantAtmos, isDownload = isDownload)
                     }
