@@ -105,6 +105,12 @@ class ZarzSession(
     /** Called once when a held session ends or is refused, so the listener learns why lossless stopped. */
     @Volatile var onLost: () -> Unit = {}
 
+    /**
+     * The broker blocks a client (by IP) with a Retry-After that can run to hours; each request
+     * during it only extends the block. As Mornye's tidal-web does, nothing is sent until it ends.
+     */
+    @Volatile private var blockedUntil = 0L
+
     private suspend fun lose(stale: Record) {
         val lost = mutex.withLock { (record == stale && stale.id.isNotBlank()).also { if (it) forget() } }
         if (lost) onLost()
@@ -160,11 +166,13 @@ class ZarzSession(
                 lose(current)
                 throw VerificationRequired()
             }
+            val wait = blockedUntil - System.currentTimeMillis()
+            if (wait > 0) throw ZarzBusy("Broker asked to wait, next try in ${wait / 1000 + 1}s (no request sent)")
             val signed = signedHeaders(
                 current.id, current.secret, appVersion, method, "/v2" + path.substringBefore('?'),
                 text.orEmpty(), System.currentTimeMillis(), randomHex(12),
             )
-            val (code, body) = send(method, BASE + path, text, signed + headers)
+            val (code, body, retryAfter) = send(method, BASE + path, text, signed + headers)
             val error = body?.str("code")?.uppercase().orEmpty()
             when {
                 code in 200..299 && body != null -> return body
@@ -180,7 +188,9 @@ class ZarzSession(
                     val message = "HTTP $code for $path" + body?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
                     // "Server busy" / "Temporarily unavailable": every retry for the next candidate or tier
                     // would mint another ticket (a 503 storm of ~30 calls a second was measured).
-                    throw if (code == 429 || code >= 500) ZarzBusy(message) else ZarzException(message)
+                    if (code != 429 && code < 500) throw ZarzException(message)
+                    if (retryAfter > 0) blockedUntil = System.currentTimeMillis() + minOf(retryAfter, MAX_WAIT_S) * 1000
+                    throw ZarzBusy(message)
                 }
             }
         }
@@ -208,7 +218,8 @@ class ZarzSession(
         }.onFailure { Log.w(TAG, "$appVersion: session refresh failed: ${it.message}") }
     }
 
-    private suspend fun send(method: String, url: String, body: String?, headers: Map<String, String>): Pair<Int, JsonObject?> {
+    /** Code, JSON answer (error bodies too), and the seconds the broker asked to wait (0 if none). */
+    private suspend fun send(method: String, url: String, body: String?, headers: Map<String, String>): Triple<Int, JsonObject?, Long> {
         val request = Request.Builder().url(url)
             .header("Accept", "application/json")
             .header("User-Agent", USER_AGENT)
@@ -216,10 +227,20 @@ class ZarzSession(
             .method(method, body?.toRequestBody(JSON_TYPE))
             .build()
         val started = System.nanoTime()
-        val (code, text) = http.newCall(request).awaitText()
+        val call = "$appVersion $method ${url.substringAfter(BASE).substringBefore('?')}"
+        fun ms() = (System.nanoTime() - started) / 1_000_000
+        val (code, text, retryHeader) = try {
+            http.newCall(request).awaitText()
+        } catch (e: CancellationException) {
+            Log.i(TAG, "$call cancelled after ${ms()}ms")
+            throw e
+        }
+        val parsed = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+        val retryAfter = retryHeader?.trim()?.toLongOrNull() ?: parsed?.str("retry_after_seconds")?.toLongOrNull() ?: 0L
         // The broker is the slow part of a Tidal / Qobuz play; this is how to see it.
-        Log.i(TAG, "$appVersion $method ${url.substringAfter(BASE).substringBefore('?')} -> HTTP $code in ${(System.nanoTime() - started) / 1_000_000}ms")
-        return code to runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+        val said = if (code in 200..299 || parsed == null) "" else listOf("code", "origin", "action").map { parsed.str(it) }.filter { it.isNotBlank() }.joinToString(" ", " [", "]")
+        Log.i(TAG, "$call -> HTTP $code$said${if (retryAfter > 0) " retry-after=${retryAfter}s" else ""} in ${ms()}ms")
+        return Triple(code, parsed, retryAfter)
     }
 
     companion object {
@@ -238,23 +259,26 @@ class ZarzSession(
         private const val PLATFORM = "extension"
         private const val WINDOW_SECONDS = 300L
         private const val PROVIDER_RETRY_MS = 1_500L
+
+        /** Mornye's cap: a client that moved to another network recovers without waiting hours. */
+        private const val MAX_WAIT_S = 15 * 60L
         private val JSON_TYPE = "application/json".toMediaType()
         private val json = Json { ignoreUnknownKeys = true }
 
         internal fun JsonObject.str(name: String): String = (this[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
         /**
-         * Code and body, error bodies included (they carry the broker's error code). Cancelling the
+         * Code, body (error bodies included: they carry the broker's error code) and Retry-After. Cancelling the
          * caller cancels the call: a blocking execute kept an Order-mode turn waiting for the broker
          * long after its time was up.
          */
-        internal suspend fun Call.awaitText(): Pair<Int, String> = suspendCancellableCoroutine { continuation ->
+        internal suspend fun Call.awaitText(): Triple<Int, String, String?> = suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { cancel() }
             enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) = continuation.resumeWithException(e)
 
                 override fun onResponse(call: Call, response: Response) {
-                    val result = runCatching { response.use { it.code to it.body?.string().orEmpty() } }
+                    val result = runCatching { response.use { Triple(it.code, it.body?.string().orEmpty(), it.header("Retry-After")) } }
                     result.fold(continuation::resume, continuation::resumeWithException)
                 }
             })
