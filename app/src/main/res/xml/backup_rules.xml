@@ -1,5 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
     <exclude domain="sharedpref" path="downloads_restore_prefs.xml" />
-    <exclude domain="sharedpref" path="zarz_sessions.xml" />
 </full-backup-content>

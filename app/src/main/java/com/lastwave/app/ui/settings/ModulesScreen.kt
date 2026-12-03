@@ -56,8 +56,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.lastwave.app.data.addon.AddonHealth
-import com.lastwave.app.data.zarz.Zarz
-import com.lastwave.app.data.zarz.ZarzProvider
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -89,7 +87,6 @@ fun ModulesScreen(
     var showAddonDialog by remember { mutableStateOf(false) }
     var editingAddonId by remember { mutableStateOf<String?>(null) }
     var addonInputText by remember { mutableStateOf("") }
-    var verifying by remember { mutableStateOf<ZarzProvider?>(null) }
     val snackbar = remember { SnackbarHostState() }
 
     // "*/*": providers misreport .lwp as octet-stream; real validation
@@ -107,13 +104,6 @@ fun ModulesScreen(
 
     LaunchedEffect(showAddonDialog) {
         if (showAddonDialog) viewModel.clearDraftHealth()
-    }
-
-    verifying?.let { provider ->
-        ZarzVerifyDialog(provider) { ok ->
-            verifying = null
-            if (ok) viewModel.addBuiltIn(provider)
-        }
     }
 
     if (showAddonDialog) {
@@ -212,8 +202,6 @@ fun ModulesScreen(
 
             itemsIndexed(httpAddons, key = { _, it -> it.id }) { index, addon ->
                 val health = addonHealthMap[addon.id]
-                val builtIn = Zarz.provider(addon.url)
-                val builtInVerified = builtIn?.session?.verified?.collectAsStateWithLifecycle()?.value
                 Card(
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -254,11 +242,7 @@ fun ModulesScreen(
 
                         Spacer(Modifier.height(8.dp))
 
-                        val statusText = when (builtInVerified) {
-                            true -> "Verified (zarz broker)"
-                            false -> "Verification needed: tap Verify"
-                            null -> health?.label() ?: if (addon.enabled) "Enabled" else "Disabled"
-                        }
+                        val statusText = health?.label() ?: if (addon.enabled) "Enabled" else "Disabled"
                         val statusColor = when (health) {
                             is AddonHealth.Ok -> MaterialTheme.colorScheme.primary
                             is AddonHealth.Unreachable, is AddonHealth.Rejected -> MaterialTheme.colorScheme.error
@@ -285,27 +269,20 @@ fun ModulesScreen(
                                         Icon(Icons.Filled.ArrowDownward, contentDescription = "Move down")
                                     }
                                 }
-                                if (builtInVerified == false) {
-                                    TextButton(onClick = { verifying = builtIn }) { Text("Verify") }
-                                } else {
-                                    TextButton(
-                                        onClick = { viewModel.testAddon(addon.id) },
-                                        enabled = !busy,
-                                    ) {
-                                        Text("Test")
-                                    }
+                                TextButton(
+                                    onClick = { viewModel.testAddon(addon.id) },
+                                    enabled = !busy,
+                                ) {
+                                    Text("Test")
                                 }
-                                // A built-in source has no URL to edit.
-                                if (builtIn == null) {
-                                    IconButton(
-                                        onClick = {
-                                            editingAddonId = addon.id
-                                            addonInputText = addon.url
-                                            showAddonDialog = true
-                                        },
-                                    ) {
-                                        Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.mod_edit_cd))
-                                    }
+                                IconButton(
+                                    onClick = {
+                                        editingAddonId = addon.id
+                                        addonInputText = addon.url
+                                        showAddonDialog = true
+                                    },
+                                ) {
+                                    Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.mod_edit_cd))
                                 }
                                 IconButton(
                                     onClick = { viewModel.removeAddon(addon.id) },
@@ -347,24 +324,6 @@ fun ModulesScreen(
                                 if (httpAddons.isEmpty()) "Connect to your personal or custom Addon server URL" else "Add another addon, tried after the ones above",
                                 style = MaterialTheme.typography.bodySmall,
                             )
-                        }
-                    }
-                }
-            }
-
-            val missingBuiltIns = Zarz.all.filter { p -> httpAddons.none { it.url == p.url } }
-            if (missingBuiltIns.isNotEmpty()) {
-                item {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-                        Text(
-                            "Tidal and Qobuz stream lossless through the zarz broker Mornye uses, after one captcha.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            missingBuiltIns.forEach { p ->
-                                TextButton(onClick = { verifying = p }) { Text("Add ${p.label}") }
-                            }
                         }
                     }
                 }

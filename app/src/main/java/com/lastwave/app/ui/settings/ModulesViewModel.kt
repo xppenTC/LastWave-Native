@@ -19,8 +19,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import com.lastwave.app.data.lossless.LosslessMusicApi
 import com.lastwave.app.data.lossless.NativeSecrets
-import com.lastwave.app.data.zarz.Zarz
-import com.lastwave.app.data.zarz.ZarzProvider
 import javax.inject.Inject
 
 /**
@@ -160,19 +158,8 @@ class ModulesViewModel @Inject constructor(
         viewModelScope.launch { settingsPreferences.setDirectSourceStream(enabled) }
     }
 
-    /** Adds Tidal or Qobuz once its captcha is passed; it then takes its place in the order like any addon. */
-    fun addBuiltIn(provider: ZarzProvider) {
-        viewModelScope.launch {
-            if (httpAddons.value.none { it.url == provider.url }) settingsPreferences.addHttpAddon(provider.url, provider.label)
-            losslessMusicApi.invalidateCredentialsCache()
-            _notice.value = "${provider.label} verified"
-        }
-    }
-
     fun removeAddon(id: String) {
         viewModelScope.launch {
-            // A removed built-in source must not keep its broker session on the phone.
-            httpAddons.value.firstOrNull { it.id == id }?.let { Zarz.provider(it.url) }?.session?.forget()
             settingsPreferences.removeHttpAddon(id)
             _addonHealthMap.value = _addonHealthMap.value - id
             losslessMusicApi.invalidateCredentialsCache()
@@ -222,11 +209,7 @@ class ModulesViewModel @Inject constructor(
         viewModelScope.launch {
             _busy.value = true
             try {
-                val health = Zarz.provider(addon.url)?.session?.let { session ->
-                    session.check()
-                    if (session.verified.value) com.lastwave.app.data.addon.AddonHealth.Ok("Verified")
-                    else com.lastwave.app.data.addon.AddonHealth.Rejected("verification needed")
-                } ?: com.lastwave.app.data.addon.AddonClient(addon.url, nativeSecrets = nativeSecrets).health()
+                val health = com.lastwave.app.data.addon.AddonClient(addon.url, nativeSecrets = nativeSecrets).health()
                 _addonHealthMap.value = _addonHealthMap.value + (id to health)
                 _addonHealth.value = health
                 _notice.value = when (health) {

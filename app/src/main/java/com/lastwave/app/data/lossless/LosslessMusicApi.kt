@@ -5,9 +5,6 @@ import android.util.Log
 import com.lastwave.app.data.artwork.awaitSuccessfulBodyOrNull
 import com.lastwave.app.data.plugin.ModuleManager
 import com.lastwave.app.data.addon.AddonClient
-import com.lastwave.app.data.addon.AddonEndpoint
-import com.lastwave.app.data.zarz.Zarz
-import com.lastwave.app.data.zarz.ZarzBusy
 import com.lastwave.app.data.addon.AddonTrack
 import com.lastwave.app.data.addon.AddonStream
 import com.lastwave.app.data.addon.HybridMediaServer
@@ -186,9 +183,6 @@ class LosslessMusicApi @Inject constructor(
         private const val FAILURE_COOLDOWN_MS = 30_000L
 
         private const val MAX_URL_SOURCES = 200
-
-        /** Laya's STREAM_ATTEMPTS: tracks of one search a zarz source opens, each a ticket and a link. */
-        private const val BROKER_STREAM_ATTEMPTS = 3
 
         /** Ceiling for one lossless resolve while playback continues on another source. */
         private const val RESOLVE_BUDGET_MS = 30_000L
@@ -786,14 +780,8 @@ class LosslessMusicApi @Inject constructor(
         val addons = settingsPreferences.httpAddons.value
         val enabled = addons.filter { it.enabled && it.url.isNotBlank() }
         if (enabled.isNotEmpty()) {
-            // A built-in source (Tidal, Qobuz) not verified yet would only burn its turn.
-            return enabled.mapNotNull {
-                val base = if (Zarz.isZarz(it.url)) {
-                    Zarz.provider(it.url)?.takeIf { p -> p.session.verified.value }?.url ?: return@mapNotNull null
-                } else {
-                    AddonClient.normalizeBase(it.url)
-                }
-                BackendCredentials(baseUrl = base, apiKey = "addon", isAddon = true)
+            return enabled.map {
+                BackendCredentials(baseUrl = AddonClient.normalizeBase(it.url), apiKey = "addon", isAddon = true)
             }
         }
         val addonUrl = settingsPreferences.addonUrl.value
@@ -995,8 +983,6 @@ class LosslessMusicApi @Inject constructor(
         val queries: List<String>,
         val qualityParam: String,
         val isAtmosPreferred: Boolean,
-        /** Laya's two (title + artist, then title): the zarz broker blocks clients that ask more. */
-        val brokerQueries: List<String>,
     )
 
     /** The exact search requests [resolveFromAddon] sends, in order. */
@@ -1039,11 +1025,7 @@ class LosslessMusicApi @Inject constructor(
             QUALITY_DATA_SAVER -> "low"
             else -> "lossless"
         }
-        val brokerQueries = listOfNotNull(
-            if (primaryArtist.isNotBlank()) "$searchableTitle $primaryArtist".trim() else null,
-            searchableTitle.trim(),
-        ).filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) }
-        return AddonSearchPlan(queries, qualityParam, preferredQuality == QUALITY_DOLBY_ATMOS, brokerQueries)
+        return AddonSearchPlan(queries, qualityParam, preferredQuality == QUALITY_DOLBY_ATMOS)
     }
 
     /** Search keys already warmed this process; bounded LRU. */
@@ -1092,8 +1074,6 @@ class LosslessMusicApi @Inject constructor(
             val key = "${creds.baseUrl}|${plan.qualityParam}|${plan.isAtmosPreferred}|${targetSeconds ?: 0}|$query"
             val fresh = synchronized(warmedSearchKeys) { warmedSearchKeys.put(key, Unit) == null }
             if (!fresh) continue
-            // The warm-up header is an HTTP-addon feature; the broker has nothing to pre-prepare.
-            if (Zarz.isZarz(creds.baseUrl)) continue
             val client = AddonClient(creds.baseUrl, resolutionClient, nativeSecrets = nativeSecrets)
             val result = try {
                 currentCoroutineContext().ensureActive()
@@ -1230,13 +1210,9 @@ class LosslessMusicApi @Inject constructor(
         isDownload: Boolean = false,
         noteFailures: Boolean = true,
     ): LosslessAudioStream? {
-        val addonClient: AddonEndpoint = Zarz.provider(addonBaseUrl)
-            ?: AddonClient(addonBaseUrl, resolutionClient, nativeSecrets = nativeSecrets)
+        val addonClient = AddonClient(addonBaseUrl, resolutionClient, nativeSecrets = nativeSecrets)
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
-        // The zarz broker answers a burst of searches and tickets with a captcha for every client
-        // on the IP, so it is asked as Laya asks it (SourceResolver: 2 queries, STREAM_ATTEMPTS = 3).
-        val isBroker = Zarz.isZarz(addonBaseUrl)
-        val queries = if (isBroker) plan.brokerQueries else plan.queries
+        val queries = plan.queries
         val isAtmosPreferred = plan.isAtmosPreferred
         val qualityParam = plan.qualityParam
 
@@ -1248,7 +1224,7 @@ class LosslessMusicApi @Inject constructor(
             val searchError = searchResult.exceptionOrNull()
             if (searchError != null) {
                 val isDefinitive = searchError.message?.contains("HTTP 429") == true ||
-                    isNetworkException(searchError) || searchError is ZarzBusy
+                    isNetworkException(searchError)
                 if (isDefinitive) {
                     Log.w(TAG, "resolveFromAddon: Addon unreachable/limited for query '$query' (${searchError.message}); falling back")
                     if (noteFailures) noteBackendFailure(addonBaseUrl)
@@ -1292,9 +1268,7 @@ class LosslessMusicApi @Inject constructor(
         // - Atmos (28): atmos -> hi_res -> lossless -> high, then YouTube. Only path containing "atmos".
         // - Hi-Res (27/7): step DOWN only (hi_res -> lossless -> high), never up to Atmos. YouTube last.
         // - 320 / Data Saver: exact lossy tier only; never resolve to lossless or Hi-Res.
-        // A broker tier already answers with the best copy at or below it; it has no Atmos.
         val qualitiesToTry = qualityTiers(qualityParam, isAtmosPreferred)
-            .let { tiers -> if (isBroker) tiers.filter { it != "atmos" }.take(1) else tiers }
         for (q in qualitiesToTry) {
             // Each tier declares its own intent: only the immersive tier
             // asks for the spatial mix, later tiers ask for stereo so a
@@ -1305,7 +1279,7 @@ class LosslessMusicApi @Inject constructor(
 
             // Hi-res / Atmos tiers scan wider: a silently-downgraded answer
             // below must not consume the attempt budget for the whole tier.
-            val tierBudget = if (isBroker) BROKER_STREAM_ATTEMPTS else if (wantAtmos) 3 else if (wantsHiRes && q == "hi_res") 4 else 2
+            val tierBudget = if (wantAtmos) 3 else if (wantsHiRes && q == "hi_res") 4 else 2
             for (candidate in targetCandidates.take(tierBudget)) {
                 currentCoroutineContext().ensureActive()
                 val trackId = candidate.rawAddonId.ifBlank { candidate.id.toString() }
@@ -1315,7 +1289,7 @@ class LosslessMusicApi @Inject constructor(
                 streamResult.exceptionOrNull()?.let { first ->
                     val retryable = first.message?.contains("HTTP 429") != true &&
                         (first.message?.contains("HTTP 5") == true || isNetworkException(first))
-                    if (retryable && !isBroker) {
+                    if (retryable) {
                         delay(150)
                         streamResult = addonClient.stream(trackId, q, wantAtmos, isDownload = isDownload)
                     }
@@ -1323,7 +1297,7 @@ class LosslessMusicApi @Inject constructor(
                 val streamError = streamResult.exceptionOrNull()
                 if (streamError != null) {
                     val isDefinitive = streamError.message?.contains("HTTP 429") == true ||
-                        isNetworkException(streamError) || streamError is ZarzBusy
+                        isNetworkException(streamError)
                     if (isDefinitive) {
                         Log.w(TAG, "resolveFromAddon: Addon stream unreachable/limited for track '$trackId' (${streamError.message}); falling back")
                         if (noteFailures) noteBackendFailure(addonBaseUrl)
