@@ -35,8 +35,14 @@ import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/**
+ * The broker can't serve this track now (busy, down, or wants its captcha again): the resolver
+ * stops asking this source for the track instead of minting ticket after ticket.
+ */
+open class ZarzBusy(message: String) : Exception(message)
+
 /** The broker wants its one-time captcha again before it answers. */
-class VerificationRequired : Exception("Verification required")
+class VerificationRequired : ZarzBusy("Verification required")
 
 class ZarzException(message: String) : Exception(message)
 
@@ -96,6 +102,14 @@ class ZarzSession(
     /** Drops the session (the source was removed, or the broker refused it). */
     fun forget() = save(record.cleared())
 
+    /** Called once when a held session ends or is refused, so the listener learns why lossless stopped. */
+    @Volatile var onLost: () -> Unit = {}
+
+    private suspend fun lose(stale: Record) {
+        val lost = mutex.withLock { (record == stale && stale.id.isNotBlank()).also { if (it) forget() } }
+        if (lost) onLost()
+    }
+
     /** Re-reads expiry: a session that ran out while the app slept reads as unverified. */
     fun check() {
         _verified.value = record.usable()
@@ -143,7 +157,7 @@ class ZarzSession(
         while (true) {
             val current = record
             if (!current.usable()) {
-                mutex.withLock { if (record == current) forget() }
+                lose(current)
                 throw VerificationRequired()
             }
             val signed = signedHeaders(
@@ -159,10 +173,15 @@ class ZarzSession(
                     delay(PROVIDER_RETRY_MS)
                 }
                 (code == 401 && error == "SESSION_INVALID") || (code == 428 && error == "VERIFY_REQUIRED") -> {
-                    mutex.withLock { if (record == current) forget() }
+                    lose(current)
                     throw VerificationRequired()
                 }
-                else -> throw ZarzException("HTTP $code for $path" + body?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty())
+                else -> {
+                    val message = "HTTP $code for $path" + body?.str("error")?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+                    // "Server busy" / "Temporarily unavailable": every retry for the next candidate or tier
+                    // would mint another ticket (a 503 storm of ~30 calls a second was measured).
+                    throw if (code == 429 || code >= 500) ZarzBusy(message) else ZarzException(message)
+                }
             }
         }
     }

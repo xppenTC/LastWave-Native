@@ -2,6 +2,9 @@ package com.lastwave.app.data.zarz
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import com.lastwave.app.data.addon.AddonEndpoint
 import com.lastwave.app.data.addon.AddonStream
 import com.lastwave.app.data.addon.AddonTrack
@@ -50,6 +53,13 @@ object Zarz {
             .callTimeout(30, TimeUnit.SECONDS)
             .build()
         providers = listOf(TidalProvider(prefs, http), QobuzProvider(prefs, http)).associateBy { it.url }
+        val main = Handler(Looper.getMainLooper())
+        val app = context.applicationContext
+        providers.values.forEach { p ->
+            p.session.onLost = {
+                main.post { Toast.makeText(app, "${p.label}: verify again in Provider Modules for lossless", Toast.LENGTH_LONG).show() }
+            }
+        }
     }
 
     fun isZarz(url: String) = url.trim().startsWith(SCHEME, ignoreCase = true)

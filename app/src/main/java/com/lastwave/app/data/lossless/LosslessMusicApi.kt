@@ -7,6 +7,7 @@ import com.lastwave.app.data.plugin.ModuleManager
 import com.lastwave.app.data.addon.AddonClient
 import com.lastwave.app.data.addon.AddonEndpoint
 import com.lastwave.app.data.zarz.Zarz
+import com.lastwave.app.data.zarz.ZarzBusy
 import com.lastwave.app.data.addon.AddonTrack
 import com.lastwave.app.data.addon.AddonStream
 import com.lastwave.app.data.addon.HybridMediaServer
@@ -1235,7 +1236,7 @@ class LosslessMusicApi @Inject constructor(
             val searchError = searchResult.exceptionOrNull()
             if (searchError != null) {
                 val isDefinitive = searchError.message?.contains("HTTP 429") == true ||
-                    isNetworkException(searchError)
+                    isNetworkException(searchError) || searchError is ZarzBusy
                 if (isDefinitive) {
                     Log.w(TAG, "resolveFromAddon: Addon unreachable/limited for query '$query' (${searchError.message}); falling back")
                     if (noteFailures) noteBackendFailure(addonBaseUrl)
@@ -1308,7 +1309,7 @@ class LosslessMusicApi @Inject constructor(
                 val streamError = streamResult.exceptionOrNull()
                 if (streamError != null) {
                     val isDefinitive = streamError.message?.contains("HTTP 429") == true ||
-                        isNetworkException(streamError)
+                        isNetworkException(streamError) || streamError is ZarzBusy
                     if (isDefinitive) {
                         Log.w(TAG, "resolveFromAddon: Addon stream unreachable/limited for track '$trackId' (${streamError.message}); falling back")
                         if (noteFailures) noteBackendFailure(addonBaseUrl)
